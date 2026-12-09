@@ -14,7 +14,7 @@ import { createLiveUpdates } from "./services/LiveUpdates";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import fs from "node:fs";
-import { clientAddress, errorDetails, log, pruneLogs, requestLogger, watchEventLoop, writeClientLogs } from "./services/Logger";
+import { clientAddress, errorDetails, flushLogs, log, pruneLogs, requestLogger, watchEventLoop, writeClientLogs } from "./services/Logger";
 import { databaseProbe } from "./services/DatabaseHealth";
 const app = express();
 const server = createServer(app);
@@ -48,8 +48,8 @@ v1Router.get("/all", async (req: Request, res: Response) => {
 app.use(cors())
 // Devices queue their own logs while offline and upload them here later. This
 // sits outside v1Router so an upload does not tell every client to refresh.
-app.post("/v1/client-logs", (req, res) => {
-  res.json({ stored: writeClientLogs(req.body, clientAddress(req.socket.remoteAddress)) });
+app.post("/v1/client-logs", async (req, res) => {
+  res.json({ stored: await writeClientLogs(req.body, clientAddress(req.socket.remoteAddress)) });
 });
 app.use("/v1", v1Router);
 // Unknown API paths end here. Otherwise the dev web middleware proxies /v1 back to
@@ -143,10 +143,14 @@ server.on('connection', socket => {
   if (!allowedHosts.includes(normalizeAddress(socket.localAddress))) socket.destroy();
 });
 void pruneUnusedItemImages().catch(error => log("warn", "image-prune-failed", errorDetails(error)));
-pruneLogs();
+void pruneLogs();
 setInterval(pruneLogs, 86400000).unref();
 watchEventLoop();
-process.on('uncaughtException', error => { log("error", "uncaught-exception", errorDetails(error)); process.exit(1); });
+process.on('uncaughtException', error => {
+  log("error", "uncaught-exception", errorDetails(error));
+  setTimeout(() => process.exit(1), 500).unref();
+  void flushLogs().finally(() => process.exit(1));
+});
 process.on('unhandledRejection', error => log("error", "unhandled-rejection", errorDetails(error)));
 void startWebServer().then(() => {
   server.listen(port, '0.0.0.0', () => {
@@ -161,6 +165,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     log("info", "server-stopping", { signal });
     await closeWebDev?.();
     await prisma.$disconnect();
+    await flushLogs();
     process.exit(0);
   }));
 }

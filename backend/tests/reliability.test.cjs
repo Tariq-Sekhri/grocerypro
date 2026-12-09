@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 function client(name, imports, extra = {}) {
+  imports = { './devMode': { isDevMode: () => false, onDevModeChange: () => {} }, './devStore': {}, ...imports };
   const source = fs.readFileSync(path.join(__dirname, '../../frontend/src/lib', name + '.ts'), 'utf8');
   const output = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const storage = new Map();
@@ -48,10 +49,13 @@ test('repeats during upload are preserved and sent in the next batch', async () 
 test('queued logs survive reload and clear after acknowledgment', async () => {
   const storage = new Map();
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
-  client('deviceLog', imports, { localStorage }).logEvent('warn', 'offline');
+  const original = client('deviceLog', imports, { localStorage });
+  original.logEvent('warn', 'offline');
+  original.flushLog();
   const api = client('deviceLog', imports, { localStorage, fetch: async () => ({ ok: true, json: async () => ({ stored: 1 }) }) });
   assert.equal(api.pendingLogCount(), 1);
   assert.equal(await api.uploadLogs(), true);
+  api.flushLog();
   assert.equal(JSON.parse(storage.get('grocerypro.deviceLog')).length, 0);
 });
 test('foreign 503 differs from database outage; recovery notifies once', async () => {
@@ -68,16 +72,16 @@ test('foreign 503 differs from database outage; recovery notifies once', async (
   data = { app: 'grocerypro', status: 'ok' }; status = 200;
   await api.checkConnection(); assert.equal(api.connectionState().phase, 'ok'); assert.equal(recovered, 1);
 });
-test('failed disk storage cannot acknowledge device logs', t => {
+test('failed disk storage cannot acknowledge device logs', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grocerypro-log-test-'));
   process.env.LOG_DIR = path.join(root, 'logs');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { writeClientLogs, logRoot } = require('../src/services/Logger.ts');
   const batch = { device: 'test', entries: [{ time: new Date().toISOString(), event: 'test', level: 'warn' }] };
-  assert.equal(writeClientLogs(batch, '127.0.0.1'), 1);
+  assert.equal(await writeClientLogs(batch, '127.0.0.1'), 1);
   assert.equal(fs.readFileSync(path.join(logRoot, fs.readdirSync(logRoot)[0]), 'utf8').trim().split('\n').length, 1);
   fs.rmSync(logRoot, { recursive: true }); fs.writeFileSync(logRoot, 'block directory creation');
-  assert.throws(() => writeClientLogs(batch, '127.0.0.1'));
+  await assert.rejects(writeClientLogs(batch, '127.0.0.1'));
 });
 test('Android diagnosis distinguishes no internet, missing Tailscale, VPN off and unreachable server', async () => {
   const cases = [

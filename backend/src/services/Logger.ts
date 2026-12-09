@@ -1,7 +1,7 @@
-import fs from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
 import type { RequestHandler } from "express";
-import { monitorEventLoopDelay } from "node:perf_hooks";
+import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
 /**
  * JSON-lines logs in backend/logs (LOG_DIR overrides), one file per kind and
@@ -15,20 +15,27 @@ const SLOW_MS = 3000;
 type Level = "info" | "warn" | "error";
 const day = (time = new Date()) => time.toISOString().slice(0, 10);
 
-function write(kind: "server" | "client", entries: object[], required = false) {
-  if (!entries.length) return;
-  try {
-    fs.mkdirSync(logRoot, { recursive: true });
-    fs.appendFileSync(path.join(logRoot, `${kind}-${day()}.log`), entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
-  } catch (error) {
-    console.error("Could not write log:", error);
-    if (required) throw error;
-  }
+const pending = { server: Promise.resolve(), client: Promise.resolve() };
+
+function write(kind: "server" | "client", entries: object[]): Promise<void> {
+  if (!entries.length) return Promise.resolve();
+  const file = path.join(logRoot, `${kind}-${day()}.log`);
+  const body = entries.map(entry => JSON.stringify(entry)).join("\n") + "\n";
+  const append = pending[kind].then(async () => {
+    await fs.mkdir(logRoot, { recursive: true });
+    await fs.appendFile(file, body);
+  });
+  pending[kind] = append.catch(error => console.error("Could not write log:", error));
+  return append;
+}
+
+export async function flushLogs(): Promise<void> {
+  await Promise.all([pending.server, pending.client]);
 }
 
 export function log(level: Level, event: string, details: Record<string, unknown> = {}) {
   const entry = { time: new Date().toISOString(), level, event, ...details };
-  write("server", [entry]);
+  void write("server", [entry]);
   (level === "error" ? console.error : level === "warn" ? console.warn : console.log)(`[${level}] ${event}`, Object.keys(details).length ? JSON.stringify(details) : "");
 }
 
@@ -57,7 +64,7 @@ const deviceEntry = (value: unknown) => value && typeof value === "object" && !A
 const MAX_ENTRY_CHARS = 4000;
 
 /** Stores a device's queued log entries. Returns how many were kept. */
-export function writeClientLogs(body: unknown, ip: string): number {
+export async function writeClientLogs(body: unknown, ip: string): Promise<number> {
   const batch = deviceEntry(body);
   const entries = Array.isArray(batch?.entries) ? batch.entries.slice(0, 1000) : [];
   const device = { device: String(batch?.device ?? "unknown").slice(0, 64), app: String(batch?.app ?? "").slice(0, 32), platform: String(batch?.platform ?? "").slice(0, 32), userAgent: String(batch?.userAgent ?? "").slice(0, 200), ip };
@@ -66,17 +73,17 @@ export function writeClientLogs(body: unknown, ip: string): number {
     const line = { ...entry, ...device, received };
     return JSON.stringify(line).length > MAX_ENTRY_CHARS ? { time: entry.time, level: entry.level, event: entry.event, ...device, received, truncated: true } : line;
   });
-  write("client", lines, true);
+  await write("client", lines);
   return lines.length;
 }
 
 /** Deletes log files older than KEEP_DAYS. */
-export function pruneLogs() {
+export async function pruneLogs() {
   const cutoff = day(new Date(Date.now() - KEEP_DAYS * 86400000));
   try {
-    for (const name of fs.readdirSync(logRoot)) {
+    for (const name of await fs.readdir(logRoot)) {
       const match = /^(server|client)-(\d{4}-\d{2}-\d{2})\.log$/.exec(name);
-      if (match && match[2] < cutoff) fs.rmSync(path.join(logRoot, name), { force: true });
+      if (match && match[2] < cutoff) await fs.rm(path.join(logRoot, name), { force: true });
     }
   } catch { /* No log folder yet. */ }
 }
@@ -85,9 +92,24 @@ export function pruneLogs() {
 export function watchEventLoop() {
   const histogram = monitorEventLoopDelay({ resolution: 50 });
   histogram.enable();
+  let sampledAt = performance.now();
+  let cpu = process.cpuUsage();
+  let utilization = performance.eventLoopUtilization();
   const timer = setInterval(() => {
+    const now = performance.now();
+    const currentCpu = process.cpuUsage();
+    const currentUtilization = performance.eventLoopUtilization();
     const maxMs = Math.round(histogram.max / 1e6);
-    if (maxMs >= 1000) log("warn", "event-loop-stall", { maxMs, memoryMb: Math.round(process.memoryUsage().rss / 1048576) });
+    if (maxMs >= 1000) log("warn", "event-loop-stall", {
+      maxMs,
+      windowMs: Math.round(now - sampledAt),
+      processCpuMs: Math.round((currentCpu.user + currentCpu.system - cpu.user - cpu.system) / 1000),
+      eventLoopActiveMs: Math.round(currentUtilization.active - utilization.active),
+      memoryMb: Math.round(process.memoryUsage().rss / 1048576),
+    });
+    sampledAt = now;
+    cpu = currentCpu;
+    utilization = currentUtilization;
     histogram.reset();
   }, 30000);
   timer.unref();
