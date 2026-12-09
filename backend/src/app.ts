@@ -12,6 +12,7 @@ import requireJson from "./middleware/requireJson";
 import { createServer } from "node:http";
 import { createLiveUpdates } from "./services/LiveUpdates";
 import path from "node:path";
+import os from "node:os";
 import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import { clientAddress, errorDetails, flushLogs, log, pruneLogs, requestLogger, watchEventLoop, writeClientLogs } from "./services/Logger";
@@ -69,6 +70,19 @@ const checkDatabase = databaseProbe(() => prisma.$queryRaw`SELECT 1`);
 // Lets the restart command confirm the new process and build are serving.
 const startedAt = new Date().toISOString();
 const buildStamp = (() => { try { return fs.readFileSync(path.join(process.cwd(), "dist/.build-stamp"), "utf8").trim(); } catch { return null; } })();
+// The boot task can inherit below-normal priority. Keep the serving process at
+// normal priority so local compiles do not starve API and websocket timers.
+if (process.platform === "win32") {
+  try {
+    const from = os.getPriority();
+    if (from > os.constants.priority.PRIORITY_NORMAL) {
+      os.setPriority(os.constants.priority.PRIORITY_NORMAL);
+      log("info", "api-priority-normal", { from, priority: os.getPriority() });
+    }
+  } catch (error) {
+    log("warn", "api-priority-unavailable", errorDetails(error));
+  }
+}
 app.get('/health', async (_req, res) => {
   try {
     await checkDatabase();
