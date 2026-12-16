@@ -1,6 +1,7 @@
 import express, { Request, Response } from "express";
 const router = express.Router();
 import prisma from "../../prisma/db";
+import { latestPriceFirst } from "../services/priceOrder";
 import { GetActiveShoppingListId } from "../services/GetActiveShoppingListId";
 import { ShoppingListItemsService } from "../services/ShoppingListItemsService";
 router.get("/shoppingList/active/", async (req: Request, res: Response) => {
@@ -24,7 +25,7 @@ router.get("/EditItem/:id", async (req: Request, res: Response) => {
   if (!id) { res.status(400).send("item id requried"); return; }
   const item = await prisma.item.findFirst({ where: { item_id: id }, include: { store_section: true } });
   if (!item) { res.status(400).send(`item with id:${id} does not exist`); return; }
-  const currentPrice = await prisma.item_price_history.findFirst({ where: { item_id: id }, orderBy: { item_price_history_id: "desc" }, select: { price: true } })
+  const currentPrice = await prisma.item_price_history.findFirst({ where: { item_id: id }, orderBy: latestPriceFirst, select: { price: true } })
   const store_sections = await prisma.store_section.findMany();
   res.send({ item, currentPrice, store_sections })
 });

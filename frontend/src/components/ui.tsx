@@ -15,9 +15,9 @@ export function Button({ onClick, children, variant = "primary", disabled, class
   return <button type={type} className={`btn btn-${variant} ${className}`} disabled={disabled} onClick={onClick} data-preload-to={preloadTo}>{children}</button>;
 }
 
-export function ScreenIntro({ eyebrow, title, description }: { eyebrow: string; title: string; description?: string }) {
+export function ScreenIntro({ eyebrow, title, description }: { eyebrow?: string; title: string; description?: string }) {
   return <div className="intro">
-    <p className="eyebrow">{eyebrow}</p>
+    {eyebrow && <p className="eyebrow">{eyebrow}</p>}
     <h1 className="intro-title">{title}</h1>
     {!!description && <p className="intro-description">{description}</p>}
   </div>;

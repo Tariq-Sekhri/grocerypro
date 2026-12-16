@@ -3,6 +3,7 @@ import { z } from "zod";
 import prisma from "../../prisma/db";
 import { ShoppingListItemsService } from "../services/ShoppingListItemsService";
 import { completeShoppingList, lockShoppingList } from "../services/CompleteShoppingList";
+import { latestPriceFirst } from "../services/priceOrder";
 const router = express.Router();
 const idSchema = z.coerce.number().int().positive();
 const cents = z.number().int().min(0).max(2147483647).nullable();
@@ -56,7 +57,7 @@ router.get("/catalog", async (req, res) => {
   const id = idSchema.safeParse(req.query.location_id);
   if (!id.success) { fail(res, "Choose a store first."); return; }
   const [items, buyers, sections, statuses] = await Promise.all([
-    prisma.item.findMany({ where: { location_id: id.data }, include: { item_favorite: { select: { user_id: true } }, store_section: true, item_price_history: { orderBy: { item_price_history_id: "desc" }, take: 1 } }, orderBy: { name: "asc" } }),
+    prisma.item.findMany({ where: { location_id: id.data }, include: { item_favorite: { select: { user_id: true } }, store_section: true, item_price_history: { orderBy: latestPriceFirst, take: 1 } }, orderBy: { name: "asc" } }),
     prisma.user.findMany({ select: { user_id: true, name: true, role: true }, orderBy: { name: "asc" } }),
     prisma.store_section.findMany({ where: { location_id: id.data }, orderBy: { sort_order: "asc" } }),
     prisma.item_status.findMany(),
@@ -93,7 +94,7 @@ router.post("/catalog", async (req, res) => {
 router.get("/catalog/:id", async (req, res) => {
   const id = idSchema.safeParse(req.params.id);
   if (!id.success) { fail(res, "Invalid item."); return; }
-  const item = await prisma.item.findUnique({ where: { item_id: id.data }, include: { item_price_history: { orderBy: { item_price_history_id: "desc" }, take: 1 } } });
+  const item = await prisma.item.findUnique({ where: { item_id: id.data }, include: { item_price_history: { orderBy: latestPriceFirst, take: 1 } } });
   if (!item) { fail(res, "Item not found.", 404); return; }
   const sections = await prisma.store_section.findMany({ where: { location_id: item.location_id }, orderBy: { sort_order: "asc" } });
   res.json({ item, price: item.item_price_history[0]?.price ?? null, sections });
@@ -107,7 +108,7 @@ router.patch("/catalog/:id", async (req, res) => {
   if (data.section_id !== null && !await prisma.store_section.findFirst({ where: { section_id: data.section_id, location_id: item.location_id } })) { fail(res, "This aisle does not belong to the store."); return; }
   const updated = await prisma.$transaction(async tx => {
     const ret = await tx.item.update({ where: { item_id: id.data }, data });
-    const previous = await tx.item_price_history.findFirst({ where: { item_id: id.data }, orderBy: { item_price_history_id: "desc" } });
+    const previous = await tx.item_price_history.findFirst({ where: { item_id: id.data }, orderBy: latestPriceFirst });
     if (price !== null && previous?.price !== price) await tx.item_price_history.create({ data: { item_id: id.data, price, effective_date: new Date() } });
     return ret;
   }, txOptions);
@@ -217,7 +218,7 @@ router.patch("/listEntries/:id", async (req, res) => {
       const current = await tx.item_in_list.findUnique({ where: { item_in_list_id: id.data }, select: { item_id: true } });
       if (current?.item_id != null) {
         const regularPrice = await tx.item_price_history.findFirst({
-          where: { item_id: current.item_id }, orderBy: { item_price_history_id: "desc" },
+          where: { item_id: current.item_id }, orderBy: latestPriceFirst,
         });
         if (regularPrice?.price == null) {
           await tx.item_price_history.create({ data: { item_id: current.item_id, price: parsed.data.discount_price, effective_date: new Date() } });
@@ -235,6 +236,27 @@ router.delete("/listEntries/:id", async (req, res) => {
   if (!entry) { fail(res, "This item is no longer on the list.", 404); return; }
   if (entry.shopping_list?.completed_at) { fail(res, "Completed lists cannot be changed.", 409); return; }
   await prisma.item_in_list.delete({ where: { item_in_list_id: id.data } }); res.sendStatus(204);
+});
+const tripPriceSchema = z.object({ regular_price: cents, discount_price: cents });
+/** Sets prices for an item on a finished trip: the regular price in effect at the trip (kept as the current price unless a newer one exists) and a one-time sale price. */
+router.patch("/listHistory/entries/:id/price", async (req, res) => {
+  const id = idSchema.safeParse(req.params.id), parsed = tripPriceSchema.safeParse(req.body);
+  if (!id.success || !parsed.success) { fail(res, "Enter valid non-negative prices."); return; }
+  const entry = await prisma.item_in_list.findUnique({ where: { item_in_list_id: id.data }, include: { shopping_list: true } });
+  if (!entry || entry.item_id == null) { fail(res, "This item is no longer on the list.", 404); return; }
+  const itemId = entry.item_id, at = entry.shopping_list?.completed_at ?? new Date();
+  const { regular_price, discount_price } = parsed.data;
+  const updated = await prisma.$transaction(async tx => {
+    if (regular_price !== null) {
+      const atTrip = await tx.item_price_history.findFirst({ where: { item_id: itemId, OR: [{ effective_date: { lte: at } }, { effective_date: null }] }, orderBy: latestPriceFirst });
+      if (atTrip?.price !== regular_price) {
+        if (atTrip && atTrip.effective_date?.getTime() === at.getTime()) await tx.item_price_history.update({ where: { item_price_history_id: atTrip.item_price_history_id }, data: { price: regular_price } });
+        else await tx.item_price_history.create({ data: { item_id: itemId, price: regular_price, effective_date: at } });
+      }
+    }
+    return tx.item_in_list.update({ where: { item_in_list_id: id.data }, data: { discount_price } });
+  }, txOptions);
+  res.json(updated);
 });
 router.get("/listHistory/:locationId", async (req, res) => {
   const id = idSchema.safeParse(req.params.locationId);

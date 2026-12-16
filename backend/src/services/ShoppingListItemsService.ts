@@ -1,4 +1,5 @@
 import prisma from "../../prisma/db"
+import { latestPriceFirst } from "./priceOrder"
 import FlattenedShoppingListItem from "@shared/types/FlattenedShoppingListItem"
 import type { item_in_list } from "../../../shared/prisma-types"
 
@@ -10,7 +11,7 @@ export const ShoppingListItemsService = async (shoppingListId: number, completed
         include: {
           item_price_history: {
             where: completedAt ? { OR: [{ effective_date: { lte: completedAt } }, { effective_date: null }] } : undefined,
-            orderBy: { item_price_history_id: "desc" },
+            orderBy: latestPriceFirst,
             take: 1,
           },
           store_section: true,
